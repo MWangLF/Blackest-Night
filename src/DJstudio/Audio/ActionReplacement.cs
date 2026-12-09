@@ -1,0 +1,130 @@
+using Dalamud.Plugin.Services;
+using DJstudio.Core.Audio;
+using DJstudio.Core.Mods;
+using DJstudio.Core.Sources;
+using DJstudio.Penumbra;
+using Lumina.Data;
+
+namespace DJstudio.Audio;
+
+internal sealed record TemplateInspection(ScdAudioInfo Audio, string SourceLabel);
+
+internal sealed class ActionReplacement(IDataManager data, TrackSources sources, PenumbraPublisher publisher)
+{
+    private static readonly ScdAudioInfo StandardVorbisAudio = new(2, 48_000, ScdCodec.Vorbis);
+
+    public async Task<TemplateInspection> InspectAsync(string path, int audioIndex, CancellationToken cancellationToken)
+    {
+        var (template, sourceLabel) = await TryReadTemplateAsync(path, cancellationToken).ConfigureAwait(false);
+        if (template is not null)
+        {
+            var meta = ScdFile.TryReadMetadata(template);
+            if (audioIndex == 0 && meta is null or { AudioCount: <= 1 })
+                return new TemplateInspection(StandardVorbisAudio, $"{sourceLabel}（单音轨，将生成完整 48kHz 立体声 Vorbis SCD）");
+
+            return new TemplateInspection(ScdFile.Inspect(template, audioIndex), sourceLabel);
+        }
+
+        if (audioIndex != 0)
+            throw new InvalidOperationException("新建自定义 SCD 路径仅支持 Audio 索引 0。");
+
+        return new TemplateInspection(StandardVorbisAudio, "新建自定义路径（将生成完整 48kHz 立体声 Vorbis SCD）");
+    }
+
+    public async Task<byte[]> BuildTimelineBytesAsync(string timelinePath, string scdGamePath, CancellationToken cancellationToken)
+    {
+        var normalized = PenumbraModFiles.ValidateTimelinePath(timelinePath);
+        byte[]? existing = null;
+
+        var resolved = await publisher.ResolvePathAsync(normalized, cancellationToken).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(resolved) && Path.IsPathFullyQualified(resolved) && File.Exists(resolved))
+            existing = await File.ReadAllBytesAsync(resolved, cancellationToken).ConfigureAwait(false);
+        else if (data.GetFile<FileResource>(normalized)?.Data is { Length: > 0 } vanilla)
+            existing = vanilla;
+
+        if (normalized.EndsWith(".pap", StringComparison.Ordinal))
+        {
+            if (existing is null)
+                throw new FileNotFoundException($"客户端未找到原版动作文件：{normalized}");
+            return TmbBuilder.InjectSoundIntoPap(existing, scdGamePath, soundIndex: 0);
+        }
+
+        return existing is not null
+            ? TmbBuilder.InjectSoundIntoTmb(existing, scdGamePath, soundIndex: 0)
+            : TmbBuilder.CreateSoundTmb(scdGamePath, soundIndex: 0);
+    }
+
+    public Task<ScdAudioInfo> PublishAsync(Track track, string path, int audioIndex, Guid collectionId,
+        CancellationToken cancellationToken,
+        string? timelinePath = null, byte[]? timelineBytes = null, ScdSoundOptions? soundOptions = null) =>
+        PublishCoreAsync(track, path, audioIndex, soundOptions,
+            (scd, token) => publisher.PublishAsync(path, scd, collectionId, token, timelinePath, timelineBytes),
+            cancellationToken);
+
+    public Task<ScdAudioInfo> PublishAsync(Track track, string path, int audioIndex, Guid collectionId,
+        ulong expectedObjectId, int expectedObjectIndex, nint expectedAddress,
+        CancellationToken cancellationToken,
+        string? timelinePath = null, byte[]? timelineBytes = null, ScdSoundOptions? soundOptions = null) =>
+        PublishCoreAsync(track, path, audioIndex, soundOptions,
+            (scd, token) => publisher.PublishAsync(path, scd, collectionId, expectedObjectId, expectedObjectIndex, expectedAddress, token, timelinePath, timelineBytes),
+            cancellationToken);
+
+    private async Task<ScdAudioInfo> PublishCoreAsync(Track track, string path, int audioIndex,
+        ScdSoundOptions? soundOptions, Func<byte[], CancellationToken, Task> publish, CancellationToken cancellationToken)
+    {
+        var (template, _) = await TryReadTemplateAsync(path, cancellationToken).ConfigureAwait(false);
+        var metadata = template is not null ? ScdFile.TryReadMetadata(template) : null;
+        var transcoder = new AudioTranscoder();
+        byte[] scd;
+        ScdAudioInfo audio;
+
+        // Multi-entry SCD bank: preserve other entries by replacing only the targeted slot.
+        if (template is not null && (audioIndex > 0 || metadata is { AudioCount: > 1 }))
+        {
+            audio = ScdFile.Inspect(template, audioIndex);
+            await using var input = await sources.OpenAudioAsync(track, cancellationToken).ConfigureAwait(false);
+            var encoded = audio.Codec == ScdCodec.MsAdpcm
+                ? await transcoder.EncodeAdpcmAsync(input, audio, cancellationToken).ConfigureAwait(false)
+                : await transcoder.EncodeVorbisAsync(input, audio.Channels, audio.SampleRate, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            scd = audio.Codec == ScdCodec.MsAdpcm
+                ? ScdFile.ReplaceAdpcm(template, audioIndex, encoded, soundOptions)
+                : ScdFile.ReplaceVorbis(template, audioIndex, encoded, soundOptions);
+        }
+        else
+        {
+            if (audioIndex != 0)
+                throw new InvalidOperationException("单音轨或新建自定义 SCD 路径仅支持 Audio 索引 0。");
+            audio = StandardVorbisAudio;
+            await using var input = await sources.OpenAudioAsync(track, cancellationToken).ConfigureAwait(false);
+            var ogg = await transcoder.EncodeVorbisAsync(input, audio.Channels, audio.SampleRate, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            var defaultBus = metadata?.BusNumber ?? (byte)16;
+            var defaultVolume = metadata?.Volume ?? 0.75f;
+            scd = ScdFile.CreateVorbis(ogg, soundOptions, defaultBus, defaultVolume);
+        }
+
+        await publish(scd, cancellationToken).ConfigureAwait(false);
+        return audio;
+    }
+
+    private async Task<(byte[]? Bytes, string SourceLabel)> TryReadTemplateAsync(string path, CancellationToken cancellationToken)
+    {
+        var normalized = PenumbraModFiles.ValidateGamePath(path);
+
+        // 1. Prefer Penumbra-resolved file on disk from external mods (never feed DJstudio's own generated SCD back as template).
+        var resolved = await publisher.ResolveExternalPathAsync(normalized, cancellationToken).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(resolved) && Path.IsPathFullyQualified(resolved) && File.Exists(resolved))
+        {
+            var bytes = await File.ReadAllBytesAsync(resolved, cancellationToken).ConfigureAwait(false);
+            return (bytes, "Penumbra 模组模板");
+        }
+
+        // 2. Fallback to vanilla game file in sqpack.
+        if (data.GetFile<FileResource>(normalized)?.Data is { Length: > 0 } vanilla)
+            return (vanilla, "原版客户端模板");
+
+        // 3. No existing template found (new custom SCD path).
+        return (null, "新建自定义路径");
+    }
+}
